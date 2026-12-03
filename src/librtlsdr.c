@@ -1491,67 +1491,17 @@ int rtlsdr_check_dongle_model(void *dev, char *manufact_check, char *product_che
 }
 
 
-int rtlsdr_open(rtlsdr_dev_t **out_dev, uint32_t index)
+/*
+ * HiDef Radio patch: everything rtlsdr_open() does AFTER it has a USB handle
+ * (dev->devh): claim the interface, reset/init the RTL2832U, detect the tuner
+ * chip, and initialise it. Moved here unchanged so rtlsdr_open() and
+ * rtlsdr_open_fd() can share it. Returns 0 on success, negative on error.
+ */
+static int rtlsdr_open_common(rtlsdr_dev_t *dev)
 {
 	int r;
-	int i;
-	libusb_device **list;
-	rtlsdr_dev_t *dev = NULL;
-	libusb_device *device = NULL;
-	uint32_t device_count = 0;
-	struct libusb_device_descriptor dd;
 	uint8_t reg;
-	ssize_t cnt;
 	uint8_t buf[EEPROM_SIZE];
-
-	dev = malloc(sizeof(rtlsdr_dev_t));
-	if (NULL == dev)
-		return -ENOMEM;
-
-	memset(dev, 0, sizeof(rtlsdr_dev_t));
-	memcpy(dev->fir, fir_default, sizeof(fir_default));
-
-	r = libusb_init(&dev->ctx);
-	if(r < 0){
-		free(dev);
-		return -1;
-	}
-
-	dev->dev_lost = 1;
-
-	cnt = libusb_get_device_list(dev->ctx, &list);
-
-	for (i = 0; i < cnt; i++) {
-		device = list[i];
-
-		libusb_get_device_descriptor(list[i], &dd);
-
-		if (find_known_device(dd.idVendor, dd.idProduct)) {
-			device_count++;
-		}
-
-		if (index == device_count - 1)
-			break;
-
-		device = NULL;
-	}
-
-	if (!device) {
-		r = -1;
-		goto err;
-	}
-
-	r = libusb_open(device, &dev->devh);
-	if (r < 0) {
-		libusb_free_device_list(list, 1);
-		fprintf(stderr, "usb_open error %d\n", r);
-		if(r == LIBUSB_ERROR_ACCESS)
-			fprintf(stderr, "Please fix the device permissions, e.g. "
-			"by installing the udev rules file rtl-sdr.rules\n");
-		goto err;
-	}
-
-	libusb_free_device_list(list, 1);
 
 	if (libusb_kernel_driver_active(dev->devh, 0) == 1) {
 		dev->driver_active = 1;
@@ -1561,7 +1511,7 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint32_t index)
 			fprintf(stderr, "Detached kernel driver\n");
 		} else {
 			fprintf(stderr, "Detaching kernel driver failed!");
-			goto err;
+			return -1;
 		}
 #else
 		fprintf(stderr, "\nKernel driver is active, or device is "
@@ -1576,7 +1526,7 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint32_t index)
 	r = libusb_claim_interface(dev->devh, 0);
 	if (r < 0) {
 		fprintf(stderr, "usb_claim_interface error %d\n", r);
-		goto err;
+		return r;
 	}
 
 	dev->rtl_xtal = DEF_RTL_XTAL_FREQ;
@@ -1702,6 +1652,74 @@ found:
 
 	rtlsdr_set_i2c_repeater(dev, 0);
 
+	return 0;
+}
+
+int rtlsdr_open(rtlsdr_dev_t **out_dev, uint32_t index)
+{
+	int r;
+	int i;
+	libusb_device **list;
+	rtlsdr_dev_t *dev = NULL;
+	libusb_device *device = NULL;
+	uint32_t device_count = 0;
+	struct libusb_device_descriptor dd;
+	ssize_t cnt;
+
+	dev = malloc(sizeof(rtlsdr_dev_t));
+	if (NULL == dev)
+		return -ENOMEM;
+
+	memset(dev, 0, sizeof(rtlsdr_dev_t));
+	memcpy(dev->fir, fir_default, sizeof(fir_default));
+
+	r = libusb_init(&dev->ctx);
+	if(r < 0){
+		free(dev);
+		return -1;
+	}
+
+	dev->dev_lost = 1;
+
+	cnt = libusb_get_device_list(dev->ctx, &list);
+
+	for (i = 0; i < cnt; i++) {
+		device = list[i];
+
+		libusb_get_device_descriptor(list[i], &dd);
+
+		if (find_known_device(dd.idVendor, dd.idProduct)) {
+			device_count++;
+		}
+
+		if (index == device_count - 1)
+			break;
+
+		device = NULL;
+	}
+
+	if (!device) {
+		r = -1;
+		goto err;
+	}
+
+	r = libusb_open(device, &dev->devh);
+	if (r < 0) {
+		libusb_free_device_list(list, 1);
+		fprintf(stderr, "usb_open error %d\n", r);
+		if(r == LIBUSB_ERROR_ACCESS)
+			fprintf(stderr, "Please fix the device permissions, e.g. "
+			"by installing the udev rules file rtl-sdr.rules\n");
+		goto err;
+	}
+
+	libusb_free_device_list(list, 1);
+
+	/* HiDef Radio patch: the rest of the setup is shared with rtlsdr_open_fd() */
+	r = rtlsdr_open_common(dev);
+	if (r < 0)
+		goto err;
+
 	*out_dev = dev;
 
 	return 0;
@@ -1715,6 +1733,65 @@ err:
 
 		free(dev);
 	}
+
+	return r;
+}
+
+/*
+ * HiDef Radio patch: open a dongle from a file descriptor (fd) that Android
+ * already opened for us (UsbDeviceConnection.getFileDescriptor()).
+ * Android apps can't search /dev/bus/usb themselves, so instead of letting
+ * libusb look for devices, we "wrap" the fd Android gave us.
+ * The fd stays owned by Android: rtlsdr_close() does NOT close it; closing
+ * the UsbDeviceConnection in Kotlin does.
+ */
+int rtlsdr_open_fd(rtlsdr_dev_t **out_dev, int fd)
+{
+	int r;
+	rtlsdr_dev_t *dev = NULL;
+	/* Tell libusb not to scan for USB devices (not allowed on Android) */
+	struct libusb_init_option opts[] = {
+		{ .option = LIBUSB_OPTION_NO_DEVICE_DISCOVERY }
+	};
+
+	dev = malloc(sizeof(rtlsdr_dev_t));
+	if (NULL == dev)
+		return -ENOMEM;
+
+	memset(dev, 0, sizeof(rtlsdr_dev_t));
+	memcpy(dev->fir, fir_default, sizeof(fir_default));
+
+	r = libusb_init_context(&dev->ctx, opts, 1);
+	if (r < 0) {
+		free(dev);
+		return r;
+	}
+
+	dev->dev_lost = 1;
+
+	/* Turn Android's fd into a normal libusb device handle */
+	r = libusb_wrap_sys_device(dev->ctx, (intptr_t)fd, &dev->devh);
+	if (r < 0 || dev->devh == NULL) {
+		fprintf(stderr, "libusb_wrap_sys_device error %d\n", r);
+		if (r >= 0)
+			r = -1;
+		goto err;
+	}
+
+	/* From here on it's exactly the same as rtlsdr_open() */
+	r = rtlsdr_open_common(dev);
+	if (r < 0)
+		goto err;
+
+	*out_dev = dev;
+
+	return 0;
+err:
+	if (dev->devh)
+		libusb_close(dev->devh);
+	if (dev->ctx)
+		libusb_exit(dev->ctx);
+	free(dev);
 
 	return r;
 }

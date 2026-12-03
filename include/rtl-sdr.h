@@ -69,6 +69,17 @@ RTLSDR_API int rtlsdr_get_index_by_serial(const char *serial);
 
 RTLSDR_API int rtlsdr_open(rtlsdr_dev_t **dev, uint32_t index);
 
+/*!
+ * HiDef Radio patch: open a device from a file descriptor that the operating
+ * system already opened (Android: UsbDeviceConnection.getFileDescriptor()).
+ * Does not search for devices. The fd is not closed by rtlsdr_close().
+ *
+ * \param dev receives the new device handle
+ * \param fd the already-open USB file descriptor
+ * \return 0 on success, negative on error
+ */
+RTLSDR_API int rtlsdr_open_fd(rtlsdr_dev_t **dev, int fd);
+
 RTLSDR_API int rtlsdr_close(rtlsdr_dev_t *dev);
 
 /* configuration functions */
